@@ -3,8 +3,8 @@ package org.firstinspires.ftc.teamcode;
 import com.pedropathing.control.PIDFCoefficients;
 import com.pedropathing.control.PIDFController;
 import com.qualcomm.hardware.rev.RevHubOrientationOnRobot;
-import com.qualcomm.robotcore.eventloop.opmode.Autonomous;
 import com.qualcomm.robotcore.eventloop.opmode.LinearOpMode;
+import com.qualcomm.robotcore.eventloop.opmode.TeleOp;
 import com.qualcomm.robotcore.hardware.DcMotor;
 import com.qualcomm.robotcore.hardware.DcMotorEx;
 import com.qualcomm.robotcore.hardware.IMU;
@@ -14,7 +14,7 @@ import com.qualcomm.robotcore.util.Range;
 import org.firstinspires.ftc.robotcore.external.navigation.AngleUnit;
 import org.firstinspires.ftc.teamcode.pedro.Constants;
 
-@Autonomous(name = "Dolly Robot - Drive")
+@TeleOp(name = "Dolly Robot - Drive")
 public class AutoDollyDriver extends LinearOpMode {
 
     private static final double TICKS_PER_REV     = 537.7;
@@ -23,6 +23,10 @@ public class AutoDollyDriver extends LinearOpMode {
 
     private static final double WHEEL_CIRCUMFERENCE_M = (WHEEL_DIAMETER_MM / 1000.0) * Math.PI;
     private static final double TICKS_PER_METER = (TICKS_PER_REV * GEAR_RATIO) / WHEEL_CIRCUMFERENCE_M;
+
+    private static final double MAX_SPEED_MPS   = 0.80;
+    private static final double SLEW_RATE_PER_S = 0.60;
+    private static final double STICK_DEADZONE  = 0.05;
 
     private static final PIDFCoefficients VEL_PIDF_COEFFS = new PIDFCoefficients(
             0.35,
@@ -37,10 +41,6 @@ public class AutoDollyDriver extends LinearOpMode {
             0.002,
             0.0
     );
-
-    private double targetDistanceM = 5.5;
-    private double totalTimeSec    = 15.0;
-    private double rampTimeSec     = 2.0;
 
     private DcMotorEx leftFront, leftBack, rightFront, rightBack;
     private IMU imu;
@@ -74,31 +74,12 @@ public class AutoDollyDriver extends LinearOpMode {
         leftVelPIDF  = new PIDFController(VEL_PIDF_COEFFS);
         rightVelPIDF = new PIDFController(VEL_PIDF_COEFFS);
         headingPIDF  = new PIDFController(HEADING_PIDF_COEFFS);
-        headingPIDF.setTargetPosition(0.0);
 
-        boolean prevUp = false, prevDown = false, prevLeft = false, prevRight = false;
-        while (opModeInInit()) {
-            boolean up    = gamepad1.dpad_up;
-            boolean down  = gamepad1.dpad_down;
-            boolean left  = gamepad1.dpad_left;
-            boolean right = gamepad1.dpad_right;
+        telemetry.addLine("Dolly Robot TeleOp Ready");
+        telemetry.addLine("Can trai: Tien/Lui | Can phai: Xoay | Giu L1: 25%");
+        telemetry.update();
 
-            if (up && !prevUp)       targetDistanceM = Math.min(10.0, targetDistanceM + 0.5);
-            if (down && !prevDown)   targetDistanceM = Math.max(1.0,  targetDistanceM - 0.5);
-            if (right && !prevRight) totalTimeSec    = Math.min(30.0, totalTimeSec + 1.0);
-            if (left && !prevLeft)   totalTimeSec    = Math.max(5.0,  totalTimeSec - 1.0);
-
-            prevUp = up; prevDown = down; prevLeft = left; prevRight = right;
-
-            double previewCruise = computeCruiseSpeed(targetDistanceM, totalTimeSec, rampTimeSec);
-            telemetry.addLine("=== SAN SANG QUAY (Chinh bang D-pad) ===");
-            telemetry.addData("Quang duong (Up/Down)", "%.1f m", targetDistanceM);
-            telemetry.addData("Thoi gian (Left/Right)", "%.1f s", totalTimeSec);
-            telemetry.addData("Toc do giu deu (Cruise)", "%.2f m/s", previewCruise);
-            telemetry.addData("IMU Yaw", "%.1f deg", getYawDeg());
-            telemetry.update();
-        }
-
+        waitForStart();
         if (isStopRequested()) return;
 
         imu.resetYaw();
@@ -106,68 +87,97 @@ public class AutoDollyDriver extends LinearOpMode {
         leftVelPIDF.reset();
         rightVelPIDF.reset();
         headingPIDF.reset();
-        headingPIDF.setTargetPosition(0.0);
 
-        double cruiseVelMps = computeCruiseSpeed(targetDistanceM, totalTimeSec, rampTimeSec);
-        ElapsedTime timer = new ElapsedTime();
+        double targetHeadingDeg = getYawDeg();
+        double smoothedForward  = 0.0;
+        double smoothedTurn     = 0.0;
+        boolean wasTurning      = false;
+
+        ElapsedTime loopTimer = new ElapsedTime();
 
         while (opModeIsActive()) {
-            double t = timer.seconds();
-            if (t >= totalTimeSec) {
-                break;
-            }
+            double dt = Math.min(loopTimer.seconds(), 0.1);
+            loopTimer.reset();
 
-            double targetVelMps = getSmoothProfileVelocity(t, totalTimeSec, rampTimeSec, cruiseVelMps);
+            double rawForward = applyDeadzone(-gamepad1.left_stick_y, STICK_DEADZONE);
+            double rawTurn    = applyDeadzone(gamepad1.right_stick_x, STICK_DEADZONE);
 
-            double leftVelMps  = getSideVelocityMps(leftFront, leftBack);
-            double rightVelMps = getSideVelocityMps(rightFront, rightBack);
+            double speedScale = gamepad1.left_bumper ? 0.25 : 0.50;
+            double targetForward = rawForward * speedScale;
+            double targetTurn    = rawTurn * speedScale;
 
-            leftVelPIDF.setTargetPosition(targetVelMps);
-            leftVelPIDF.updatePosition(leftVelMps);
-            leftVelPIDF.updateFeedForwardInput(targetVelMps);
-            double baseLeftPower = leftVelPIDF.run();
-
-            rightVelPIDF.setTargetPosition(targetVelMps);
-            rightVelPIDF.updatePosition(rightVelMps);
-            rightVelPIDF.updateFeedForwardInput(targetVelMps);
-            double baseRightPower = rightVelPIDF.run();
+            smoothedForward = approach(smoothedForward, targetForward, SLEW_RATE_PER_S * dt);
+            smoothedTurn    = approach(smoothedTurn, targetTurn, SLEW_RATE_PER_S * dt);
 
             double yawDeg = getYawDeg();
-            headingPIDF.updatePosition(yawDeg);
-            double turnCorrection = headingPIDF.run();
+            double turnCorrection = 0.0;
 
-            double leftPower  = Range.clip(baseLeftPower  - turnCorrection, -1.0, 1.0);
-            double rightPower = Range.clip(baseRightPower + turnCorrection, -1.0, 1.0);
+            boolean isTurning = Math.abs(rawTurn) > 0.0;
+            if (isTurning) {
+                targetHeadingDeg = yawDeg;
+                headingPIDF.reset();
+                wasTurning = true;
+            } else {
+                if (wasTurning) {
+                    targetHeadingDeg = yawDeg;
+                    headingPIDF.reset();
+                    wasTurning = false;
+                }
+                if (Math.abs(smoothedForward) > 0.01) {
+                    double headingError = AngleUnit.normalizeDegrees(targetHeadingDeg - yawDeg);
+                    headingPIDF.setTargetPosition(0.0);
+                    headingPIDF.updatePosition(-headingError);
+                    turnCorrection = headingPIDF.run();
+                }
+            }
 
-            setSidePowers(leftPower, rightPower);
+            if (Math.abs(smoothedForward) < 0.005 && Math.abs(smoothedTurn) < 0.005) {
+                leftVelPIDF.reset();
+                rightVelPIDF.reset();
+                setSidePowers(0.0, 0.0);
+            } else {
+                double targetForwardVelMps = smoothedForward * MAX_SPEED_MPS;
+                double leftVelMps  = getSideVelocityMps(leftFront, leftBack);
+                double rightVelMps = getSideVelocityMps(rightFront, rightBack);
 
-            double traveledM = getAverageDistanceM();
-            telemetry.addData("Thoi gian", "%.2f / %.1f s", t, totalTimeSec);
-            telemetry.addData("Quang duong", "%.2f / %.1f m", traveledM, targetDistanceM);
-            telemetry.addData("Target Vel", "%.2f m/s", targetVelMps);
-            telemetry.addData("Actual Vel (L | R)", "%.2f | %.2f m/s", leftVelMps, rightVelMps);
-            telemetry.addData("IMU Yaw", "%.2f deg", yawDeg);
+                leftVelPIDF.setTargetPosition(targetForwardVelMps);
+                leftVelPIDF.updatePosition(leftVelMps);
+                leftVelPIDF.updateFeedForwardInput(targetForwardVelMps);
+                double baseLeftPower = leftVelPIDF.run();
+
+                rightVelPIDF.setTargetPosition(targetForwardVelMps);
+                rightVelPIDF.updatePosition(rightVelMps);
+                rightVelPIDF.updateFeedForwardInput(targetForwardVelMps);
+                double baseRightPower = rightVelPIDF.run();
+
+                double totalTurn = smoothedTurn - turnCorrection;
+                double leftPower  = Range.clip(baseLeftPower  + totalTurn, -speedScale, speedScale);
+                double rightPower = Range.clip(baseRightPower - totalTurn, -speedScale, speedScale);
+
+                setSidePowers(leftPower, rightPower);
+            }
+
+            telemetry.addData("Speed Mode", gamepad1.left_bumper ? "25% (Cham)" : "50% (Thuong)");
+            telemetry.addData("Target Vel", "%.2f m/s", smoothedForward * MAX_SPEED_MPS);
+            telemetry.addData("Actual Vel (L | R)", "%.2f | %.2f m/s",
+                    getSideVelocityMps(leftFront, leftBack),
+                    getSideVelocityMps(rightFront, rightBack));
+            telemetry.addData("Distance", "%.2f m", getAverageDistanceM());
+            telemetry.addData("Yaw / Target", "%.1f / %.1f deg", yawDeg, targetHeadingDeg);
             telemetry.update();
         }
 
         setSidePowers(0.0, 0.0);
     }
 
-    private double computeCruiseSpeed(double distM, double totalT, double rampT) {
-        double effectiveTime = Math.max(1.0, totalT - rampT);
-        return distM / effectiveTime;
+    private double applyDeadzone(double value, double deadzone) {
+        return Math.abs(value) < deadzone ? 0.0 : value;
     }
 
-    private double getSmoothProfileVelocity(double t, double totalT, double rampT, double vCruise) {
-        double safeRamp = Math.min(rampT, totalT * 0.45);
-        if (t < safeRamp) {
-            return vCruise * 0.5 * (1.0 - Math.cos(Math.PI * t / safeRamp));
-        } else if (t < totalT - safeRamp) {
-            return vCruise;
-        } else {
-            double dt = t - (totalT - safeRamp);
-            return vCruise * 0.5 * (1.0 + Math.cos(Math.PI * dt / safeRamp));
-        }
+    private double approach(double current, double target, double maxDelta) {
+        double diff = target - current;
+        if (Math.abs(diff) <= maxDelta) return target;
+        return current + Math.signum(diff) * maxDelta;
     }
 
     private double getSideVelocityMps(DcMotorEx front, DcMotorEx back) {
