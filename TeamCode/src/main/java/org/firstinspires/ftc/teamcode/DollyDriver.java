@@ -15,7 +15,7 @@ import org.firstinspires.ftc.robotcore.external.navigation.AngleUnit;
 import org.firstinspires.ftc.teamcode.pedro.Constants;
 
 @TeleOp(name = "Dolly Robot - Drive")
-public class TeleDollyDriver extends LinearOpMode {
+public class DollyDriver extends LinearOpMode {
 
     private static final double TICKS_PER_REV     = 537.7;
     private static final double WHEEL_DIAMETER_MM = 96.0;
