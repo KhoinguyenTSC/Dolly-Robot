@@ -1,223 +1,252 @@
 package org.firstinspires.ftc.teamcode;
 
-import com.pedropathing.control.PIDFCoefficients;
-import com.pedropathing.control.PIDFController;
+import com.qualcomm.hardware.lynx.LynxModule;
 import com.qualcomm.hardware.rev.RevHubOrientationOnRobot;
-import com.qualcomm.robotcore.eventloop.opmode.LinearOpMode;
+import com.qualcomm.robotcore.eventloop.opmode.OpMode;
 import com.qualcomm.robotcore.eventloop.opmode.TeleOp;
 import com.qualcomm.robotcore.hardware.DcMotor;
 import com.qualcomm.robotcore.hardware.DcMotorEx;
+import com.qualcomm.robotcore.hardware.DcMotorSimple;
 import com.qualcomm.robotcore.hardware.IMU;
+import com.qualcomm.robotcore.hardware.VoltageSensor;
 import com.qualcomm.robotcore.util.ElapsedTime;
 import com.qualcomm.robotcore.util.Range;
 
 import org.firstinspires.ftc.robotcore.external.navigation.AngleUnit;
 import org.firstinspires.ftc.teamcode.pedro.Constants;
 
+import java.util.List;
+
+/**
+ * Xe dolly quay phim.
+ *
+ * MANUAL (dat xe vao vi tri): can trai = tien/lui, can phai = xoay, giu L1 = cham.
+ * TAKE (tu dong):
+ *   A = quay tien, Y = quay lui, B = dung em
+ *   D-pad len/xuong = chinh quang duong (5.0 - 6.0 m), giu nguyen cho 5 take
+ */
 @TeleOp(name = "Dolly Robot - Drive")
-public class DollyDriver extends LinearOpMode {
+public class DollyDriver extends OpMode {
 
     private static final double TICKS_PER_REV     = 537.7;
     private static final double WHEEL_DIAMETER_MM = 96.0;
     private static final double GEAR_RATIO        = 1.0;
+    // Do thuc te: neu xe chay 5.10 m khi dat 5.00 m thi nhan voi 5.00/5.10
+    private static final double TICKS_PER_METER =
+            (TICKS_PER_REV * GEAR_RATIO) / (WHEEL_DIAMETER_MM / 1000.0 * Math.PI);
 
-    private static final double WHEEL_CIRCUMFERENCE_M = (WHEEL_DIAMETER_MM / 1000.0) * Math.PI;
-    private static final double TICKS_PER_METER = (TICKS_PER_REV * GEAR_RATIO) / WHEEL_CIRCUMFERENCE_M;
+    private static final double MIN_DISTANCE_M = 5.0;
+    private static final double MAX_DISTANCE_M = 6.0;
+    private static final double DISTANCE_STEP_M = 0.25;
+    private static final double COUNTDOWN_S = 2.0; // cho gimbal va xe dung yen
 
-    private static final double MAX_SPEED_MPS   = 0.80;
-    private static final double SLEW_RATE_PER_S = 0.60;
-    private static final double STICK_DEADZONE  = 0.05;
+    private static final double MANUAL_SLEW_PER_S = 0.60;
+    private static final double STICK_DEADZONE    = 0.05;
 
-    private static final PIDFCoefficients VEL_PIDF_COEFFS = new PIDFCoefficients(
-            0.35,
-            0.0,
-            0.02,
-            0.65
-    );
+    // static: giu nguyen khi chay lai OpMode (mat khi tat app)
+    private static double distanceM = MIN_DISTANCE_M;
 
-    private static final PIDFCoefficients HEADING_PIDF_COEFFS = new PIDFCoefficients(
-            0.015,
-            0.0,
-            0.002,
-            0.0
-    );
+    private enum State { MANUAL, COUNTDOWN, TAKE }
 
-    private DcMotorEx leftFront, leftBack, rightFront, rightBack;
+    private final DcMotorEx[] motors = new DcMotorEx[4]; // LF, LB, RF, RB
+    private final int[] startTicks = new int[4];
+    private List<LynxModule> hubs;
     private IMU imu;
+    private VoltageSensor battery;
 
-    private PIDFController leftVelPIDF, rightVelPIDF, headingPIDF;
+    private final ElapsedTime stateTimer = new ElapsedTime();
+    private final ElapsedTime loopTimer = new ElapsedTime();
+    private final ElapsedTime voltageTimer = new ElapsedTime();
+
+    private State state = State.MANUAL;
+    private TakeController take;
+    private double takeDirection;
+    private double voltage;
+    private double manualForward, manualTurn, manualHeading;
+    private int takeCount;
+    private String lastResult = "-";
 
     @Override
-    public void runOpMode() {
-        leftFront  = hardwareMap.get(DcMotorEx.class, "left_front");
-        leftBack   = hardwareMap.get(DcMotorEx.class, "left_back");
-        rightFront = hardwareMap.get(DcMotorEx.class, "right_front");
-        rightBack  = hardwareMap.get(DcMotorEx.class, "right_back");
+    public void init() {
+        String[] names = {"left_front", "left_back", "right_front", "right_back"};
+        DcMotorSimple.Direction[] directions = {
+                Constants.LEFT_FRONT_DIR, Constants.LEFT_BACK_DIR,
+                Constants.RIGHT_FRONT_DIR, Constants.RIGHT_BACK_DIR
+        };
+        for (int i = 0; i < 4; i++) {
+            motors[i] = hardwareMap.get(DcMotorEx.class, names[i]);
+            motors[i].setDirection(directions[i]);
+            motors[i].setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.BRAKE);
+            motors[i].setMode(DcMotor.RunMode.STOP_AND_RESET_ENCODER);
+            motors[i].setMode(DcMotor.RunMode.RUN_WITHOUT_ENCODER);
+        }
 
-        leftFront.setDirection(Constants.LEFT_FRONT_DIR);
-        leftBack.setDirection(Constants.LEFT_BACK_DIR);
-        rightFront.setDirection(Constants.RIGHT_FRONT_DIR);
-        rightBack.setDirection(Constants.RIGHT_BACK_DIR);
-
-        setAllZeroPowerBehavior(DcMotor.ZeroPowerBehavior.BRAKE);
-        resetAllEncoders();
+        hubs = hardwareMap.getAll(LynxModule.class);
+        for (LynxModule hub : hubs) {
+            hub.setBulkCachingMode(LynxModule.BulkCachingMode.MANUAL);
+        }
 
         imu = hardwareMap.get(IMU.class, "imu");
-        IMU.Parameters imuParams = new IMU.Parameters(
-                new RevHubOrientationOnRobot(
-                        RevHubOrientationOnRobot.LogoFacingDirection.UP,
-                        RevHubOrientationOnRobot.UsbFacingDirection.FORWARD
-                )
-        );
-        imu.initialize(imuParams);
+        imu.initialize(new IMU.Parameters(new RevHubOrientationOnRobot(
+                RevHubOrientationOnRobot.LogoFacingDirection.UP,
+                RevHubOrientationOnRobot.UsbFacingDirection.FORWARD)));
 
-        leftVelPIDF  = new PIDFController(VEL_PIDF_COEFFS);
-        rightVelPIDF = new PIDFController(VEL_PIDF_COEFFS);
-        headingPIDF  = new PIDFController(HEADING_PIDF_COEFFS);
+        battery = hardwareMap.voltageSensor.iterator().next();
+        voltage = battery.getVoltage();
+    }
 
-        telemetry.addLine("Dolly Robot TeleOp Ready");
-        telemetry.addLine("Can trai: Tien/Lui | Can phai: Xoay | Giu L1: 25%");
-        telemetry.update();
+    @Override
+    public void init_loop() {
+        telemetry.addLine("San sang. A = take tien, Y = take lui, B = dung");
+        telemetry.addData("Quang duong", "%.2f m / %.1f s",
+                distanceM, TakeController.durationS(distanceM));
+        telemetry.addData("Pin", "%.1f V", battery.getVoltage());
+    }
 
-        waitForStart();
-        if (isStopRequested()) return;
-
+    @Override
+    public void start() {
         imu.resetYaw();
-        resetAllEncoders();
-        leftVelPIDF.reset();
-        rightVelPIDF.reset();
-        headingPIDF.reset();
+        manualHeading = 0.0;
+        // Bo qua nut da bam truoc khi Start (vd. Start+A de ket noi gamepad)
+        gamepad1.aWasPressed();
+        gamepad1.yWasPressed();
+        gamepad1.bWasPressed();
+        loopTimer.reset();
+    }
 
-        double targetHeadingDeg = getYawDeg();
-        double smoothedForward  = 0.0;
-        double smoothedTurn     = 0.0;
-        boolean wasTurning      = false;
+    @Override
+    public void loop() {
+        for (LynxModule hub : hubs) hub.clearBulkCache();
 
-        ElapsedTime loopTimer = new ElapsedTime();
+        double dt = Math.min(loopTimer.seconds(), 0.1);
+        loopTimer.reset();
 
-        while (opModeIsActive()) {
-            double dt = Math.min(loopTimer.seconds(), 0.1);
-            loopTimer.reset();
-
-            double rawForward = applyDeadzone(-gamepad1.left_stick_y, STICK_DEADZONE);
-            double rawTurn    = applyDeadzone(gamepad1.right_stick_x, STICK_DEADZONE);
-
-            double speedScale = gamepad1.left_bumper ? 0.25 : 0.50;
-            double targetForward = rawForward * speedScale;
-            double targetTurn    = rawTurn * speedScale;
-
-            smoothedForward = approach(smoothedForward, targetForward, SLEW_RATE_PER_S * dt);
-            smoothedTurn    = approach(smoothedTurn, targetTurn, SLEW_RATE_PER_S * dt);
-
-            double yawDeg = getYawDeg();
-            double turnCorrection = 0.0;
-
-            boolean isTurning = Math.abs(rawTurn) > 0.0;
-            if (isTurning) {
-                targetHeadingDeg = yawDeg;
-                headingPIDF.reset();
-                wasTurning = true;
-            } else {
-                if (wasTurning) {
-                    targetHeadingDeg = yawDeg;
-                    headingPIDF.reset();
-                    wasTurning = false;
-                }
-                if (Math.abs(smoothedForward) > 0.01) {
-                    double headingError = AngleUnit.normalizeDegrees(targetHeadingDeg - yawDeg);
-                    headingPIDF.setTargetPosition(0.0);
-                    headingPIDF.updatePosition(-headingError);
-                    turnCorrection = headingPIDF.run();
-                }
-            }
-
-            if (Math.abs(smoothedForward) < 0.005 && Math.abs(smoothedTurn) < 0.005) {
-                leftVelPIDF.reset();
-                rightVelPIDF.reset();
-                setSidePowers(0.0, 0.0);
-            } else {
-                double targetForwardVelMps = smoothedForward * MAX_SPEED_MPS;
-                double leftVelMps  = getSideVelocityMps(leftFront, leftBack);
-                double rightVelMps = getSideVelocityMps(rightFront, rightBack);
-
-                leftVelPIDF.setTargetPosition(targetForwardVelMps);
-                leftVelPIDF.updatePosition(leftVelMps);
-                leftVelPIDF.updateFeedForwardInput(targetForwardVelMps);
-                double baseLeftPower = leftVelPIDF.run();
-
-                rightVelPIDF.setTargetPosition(targetForwardVelMps);
-                rightVelPIDF.updatePosition(rightVelMps);
-                rightVelPIDF.updateFeedForwardInput(targetForwardVelMps);
-                double baseRightPower = rightVelPIDF.run();
-
-                double totalTurn = smoothedTurn - turnCorrection;
-                double leftPower  = Range.clip(baseLeftPower  + totalTurn, -speedScale, speedScale);
-                double rightPower = Range.clip(baseRightPower - totalTurn, -speedScale, speedScale);
-
-                setSidePowers(leftPower, rightPower);
-            }
-
-            telemetry.addData("Speed Mode", gamepad1.left_bumper ? "25% (Cham)" : "50% (Thuong)");
-            telemetry.addData("Target Vel", "%.2f m/s", smoothedForward * MAX_SPEED_MPS);
-            telemetry.addData("Actual Vel (L | R)", "%.2f | %.2f m/s",
-                    getSideVelocityMps(leftFront, leftBack),
-                    getSideVelocityMps(rightFront, rightBack));
-            telemetry.addData("Distance", "%.2f m", getAverageDistanceM());
-            telemetry.addData("Yaw / Target", "%.1f / %.1f deg", yawDeg, targetHeadingDeg);
-            telemetry.update();
+        if (voltageTimer.seconds() > 0.2) {
+            voltage += 0.3 * (battery.getVoltage() - voltage);
+            voltageTimer.reset();
         }
 
-        setSidePowers(0.0, 0.0);
-    }
+        double yaw = imu.getRobotYawPitchRollAngles().getYaw(AngleUnit.DEGREES);
+        double yawRate = imu.getRobotAngularVelocity(AngleUnit.DEGREES).zRotationRate;
 
-    private double applyDeadzone(double value, double deadzone) {
-        return Math.abs(value) < deadzone ? 0.0 : value;
-    }
+        // Doc het 3 nut moi vong de khong con lenh cu bi giu lai
+        boolean forwardPressed = gamepad1.aWasPressed();
+        boolean backPressed = gamepad1.yWasPressed();
+        boolean stopPressed = gamepad1.bWasPressed();
+        boolean longer = gamepad1.dpadUpWasPressed();
+        boolean shorter = gamepad1.dpadDownWasPressed();
 
-    private double approach(double current, double target, double maxDelta) {
-        double diff = target - current;
-        if (Math.abs(diff) <= maxDelta) return target;
-        return current + Math.signum(diff) * maxDelta;
-    }
+        switch (state) {
+            case MANUAL:
+                if (longer)  distanceM = Math.min(MAX_DISTANCE_M, distanceM + DISTANCE_STEP_M);
+                if (shorter) distanceM = Math.max(MIN_DISTANCE_M, distanceM - DISTANCE_STEP_M);
+                if (forwardPressed || backPressed) {
+                    takeDirection = forwardPressed ? 1.0 : -1.0;
+                    stopMotors();
+                    stateTimer.reset();
+                    state = State.COUNTDOWN;
+                } else {
+                    driveManual(dt, yaw, yawRate);
+                }
+                break;
 
-    private double getSideVelocityMps(DcMotorEx front, DcMotorEx back) {
-        double avgTicksPerSec = (front.getVelocity() + back.getVelocity()) / 2.0;
-        return avgTicksPerSec / TICKS_PER_METER;
-    }
+            case COUNTDOWN:
+                if (stopPressed) {
+                    returnToManual(yaw, "Da huy");
+                } else if (stateTimer.seconds() >= COUNTDOWN_S) {
+                    for (int i = 0; i < 4; i++) startTicks[i] = motors[i].getCurrentPosition();
+                    // Huong luc bat dau la huong phai giu trong ca take
+                    take = new TakeController(distanceM, takeDirection, yaw);
+                    takeCount++;
+                    stateTimer.reset();
+                    state = State.TAKE;
+                }
+                break;
 
-    private double getAverageDistanceM() {
-        double sumTicks = leftFront.getCurrentPosition()
-                + leftBack.getCurrentPosition()
-                + rightFront.getCurrentPosition()
-                + rightBack.getCurrentPosition();
-        return (sumTicks / 4.0) / TICKS_PER_METER;
-    }
+            case TAKE:
+                double t = stateTimer.seconds();
+                if (stopPressed) take.requestStop(t);
 
-    private double getYawDeg() {
-        return AngleUnit.normalizeDegrees(
-                imu.getRobotYawPitchRollAngles().getYaw(AngleUnit.DEGREES)
-        );
-    }
+                double[] pos = new double[4];
+                double[] vel = new double[4];
+                for (int i = 0; i < 4; i++) {
+                    pos[i] = (motors[i].getCurrentPosition() - startTicks[i]) / TICKS_PER_METER;
+                    vel[i] = motors[i].getVelocity() / TICKS_PER_METER;
+                }
+                double[] power = take.update(t, pos, vel, yaw, yawRate, voltage);
+                for (int i = 0; i < 4; i++) motors[i].setPower(power[i]);
 
-    private void setSidePowers(double left, double right) {
-        leftFront.setPower(left);
-        leftBack.setPower(left);
-        rightFront.setPower(right);
-        rightBack.setPower(right);
-    }
+                double distance = (pos[0] + pos[1] + pos[2] + pos[3]) / 4.0;
+                telemetry.addData("Muc tieu / Thuc", "%.2f / %.2f m", take.getTargetPos(), distance);
+                telemetry.addData("Van toc dat", "%.2f m/s", take.getTargetVel());
+                telemetry.addData("Lech huong", "%.1f deg",
+                        TakeController.wrapDeg(yaw - take.getHeadingTarget()));
 
-    private void setAllZeroPowerBehavior(DcMotor.ZeroPowerBehavior behavior) {
-        leftFront.setZeroPowerBehavior(behavior);
-        leftBack.setZeroPowerBehavior(behavior);
-        rightFront.setZeroPowerBehavior(behavior);
-        rightBack.setZeroPowerBehavior(behavior);
-    }
-
-    private void resetAllEncoders() {
-        DcMotorEx[] motors = {leftFront, leftBack, rightFront, rightBack};
-        for (DcMotorEx m : motors) {
-            m.setMode(DcMotor.RunMode.STOP_AND_RESET_ENCODER);
-            m.setMode(DcMotor.RunMode.RUN_WITHOUT_ENCODER);
+                if (take.isDone()) {
+                    String result = take.getFault() != null
+                            ? "LOI: " + take.getFault()
+                            : String.format("%.2f m, %.1f s, lech %.1f deg", distance, t,
+                            TakeController.wrapDeg(yaw - take.getHeadingTarget()));
+                    returnToManual(yaw, result);
+                }
+                break;
         }
+
+        telemetry.addData("Trang thai", state);
+        telemetry.addData("Take so", takeCount);
+        telemetry.addData("Ket qua truoc", lastResult);
+        telemetry.addData("Quang duong", "%.2f m / %.1f s",
+                distanceM, TakeController.durationS(distanceM));
+        telemetry.addData("Pin", "%.1f V", voltage);
+    }
+
+    @Override
+    public void stop() {
+        stopMotors();
+    }
+
+    private void driveManual(double dt, double yaw, double yawRate) {
+        double scale = gamepad1.left_bumper ? 0.25 : 0.50;
+        double stickForward = applyDeadzone(-gamepad1.left_stick_y);
+        double stickTurn = applyDeadzone(gamepad1.right_stick_x);
+
+        double step = MANUAL_SLEW_PER_S * dt;
+        manualForward += Range.clip(stickForward * scale - manualForward, -step, step);
+        manualTurn += Range.clip(stickTurn * scale - manualTurn, -step, step);
+
+        double correction = 0.0;
+        if (stickTurn != 0.0 || Math.abs(manualTurn) > 0.01) {
+            manualHeading = yaw;
+        } else if (Math.abs(manualForward) > 0.01) {
+            correction = Range.clip(
+                    TakeController.HEADING_KP * TakeController.wrapDeg(manualHeading - yaw)
+                            - TakeController.HEADING_KD * yawRate,
+                    -TakeController.MAX_TURN, TakeController.MAX_TURN);
+        }
+
+        double turn = manualTurn - correction; // duong = quay phai
+        double left = Range.clip(manualForward + turn, -scale, scale);
+        double right = Range.clip(manualForward - turn, -scale, scale);
+        motors[0].setPower(left);
+        motors[1].setPower(left);
+        motors[2].setPower(right);
+        motors[3].setPower(right);
+    }
+
+    private void returnToManual(double yaw, String result) {
+        stopMotors();
+        lastResult = result;
+        manualForward = 0.0;
+        manualTurn = 0.0;
+        manualHeading = yaw;
+        state = State.MANUAL;
+    }
+
+    private void stopMotors() {
+        for (DcMotorEx motor : motors) motor.setPower(0.0);
+    }
+
+    private static double applyDeadzone(double value) {
+        return Math.abs(value) < STICK_DEADZONE ? 0.0 : value;
     }
 }
